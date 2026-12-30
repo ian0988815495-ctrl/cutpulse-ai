@@ -34,7 +34,9 @@ export function apiUrl(path: string): string {
 }
 
 async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(apiUrl(path), init);
+  const headers = new Headers(init?.headers);
+  headers.set('X-Pinggy-No-Screen', '1');
+  const res = await fetch(apiUrl(path), { ...init, headers });
   if (!res.ok) {
     let detail = `連線失敗 (${res.status})`;
     try {

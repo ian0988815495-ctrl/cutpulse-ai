@@ -30,7 +30,10 @@
 
 1. 直接點上方 **Open in Colab** 連結（或請 Muse 開啟 `https://colab.research.google.com/github/ian0988815495-ctrl/cutpulse-ai/blob/main/colab/CutPulse_AI_Colab_GPU.ipynb`）。
 2. 上方選單切換執行階段為免費 **`T4 GPU`**，按 **「全部執行」**。
-3. 約 1～2 分鐘後畫面最下方會出現 **`https://xxxxx.trycloudflare.com`** 連結與 QR Code——用 iPhone Safari 點開（建議分享 → **加入主畫面**），即可全螢幕匯入相簿影片、剪輯並下載 MP4 存回相簿！
+3. 約 1～2 分鐘後系統會自動完成 **DNS（1.1.1.1 / 8.8.8.8）＋ HTTPS `/api/health` 200 ＋ 前端首頁驗證**，並同時提供兩種免費入口：
+   - **公開 HTTPS 網址（跨裝置／Muse 代開推薦）**：預設採免註冊 OpenSSH 通道 `Pinggy`（TCP 443 不限速，首次點一下 Enter Site 即進剪輯台），異常時自動容錯切換至 `localhost.run`，內建每 25 秒心跳監控與斷線自動重連。
+   - **Colab 官方安全視窗（同瀏覽器最穩）**：使用 Google Colab 官方 `serve_kernel_port_as_window`，完全不經過任何外部代理通道。
+4. 用 iPhone Safari 點開即可全螢幕匯入相簿影片、剪輯並下載 MP4 存回相簿！（建議點分享 → **加入主畫面**）
 
 ---
 

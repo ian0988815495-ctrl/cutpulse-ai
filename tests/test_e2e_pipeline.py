@@ -466,3 +466,25 @@ def test_real_mandarin_speech_whisper_ng_retake_detection(tmp_path: Path):
     assert any(s.kind == "ng_take" and s.is_deleted for s in speech_segs[:-1]), (
         f"未將前段重講標記為 NG: {[(s.text, s.kind, s.is_deleted) for s in speech_segs]}"
     )
+
+
+def test_colab_notebook_and_tunnel_module():
+    """驗證 Colab 筆記本 JSON 結構完整且 colab_tunnel 通道設定不含故障的預設 QUIC trycloudflare。"""
+    import colab_tunnel
+
+    nb_path = ROOT / "colab" / "CutPulse_AI_Colab_GPU.ipynb"
+    nb = json.loads(nb_path.read_text(encoding="utf-8"))
+    assert len(nb["cells"]) == 4
+    full_src = "\n".join("".join(c.get("source") or []) for c in nb["cells"])
+    assert "colab_tunnel" in full_src
+    assert "serve_kernel_port_as_window" in full_src
+    assert "cloudflared-linux-amd64" not in full_src
+
+    cmd_p, rx_p, _ = colab_tunnel._provider_spec("pinggy", 8000)
+    assert "-p" in cmd_p and "443" in cmd_p and "a.pinggy.io" in cmd_p
+    assert "pinggy" in rx_p
+    cmd_l, rx_l, _ = colab_tunnel._provider_spec("localhost_run", 8000)
+    assert "nokey@localhost.run" in cmd_l and "lhr" in rx_l
+    cmd_c, _, marker_c = colab_tunnel._provider_spec("cloudflared", 8000)
+    assert "--protocol" in cmd_c and "http2" in cmd_c and marker_c == "Registered tunnel connection"
+
