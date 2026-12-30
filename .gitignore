@@ -1,0 +1,18 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+
+# Runtime project data (uploaded videos & exports)
+data/
+
+# Frontend dependencies (keep frontend/dist committed for zero-build Colab!)
+frontend/node_modules/
+
+# OS / Editor
+.DS_Store
+*.swp
+.idea/
+.vscode/

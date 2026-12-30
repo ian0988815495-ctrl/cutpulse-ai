@@ -1,0 +1,7 @@
+# Google Colab / 本機 GPU 進階精準語音與音樂分析依賴
+faster-whisper>=1.1.0
+opencc-python-reimplemented>=0.1.7
+librosa>=0.10.2
+soundfile>=0.12.1
+# 選配：若需詞級強制對齊 (WhisperX) 可在 Colab GPU 環境啟用
+# whisperx
