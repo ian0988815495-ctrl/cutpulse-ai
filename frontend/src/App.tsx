@@ -240,8 +240,15 @@ export default function App() {
     }
   };
 
-  const handleRunCommand = async (instruction: string): Promise<string> => {
-    if (!activeProject) return '請先開啟一個專案';
+  const handleRunCommand = async (instruction: string) => {
+    if (!activeProject) {
+      return {
+        reply: '請先開啟一個專案',
+        actions_applied: [],
+        engine_used: 'none',
+        project: activeProject as unknown as ProjectState,
+      };
+    }
     setBusy(true);
     try {
       const res = await api.runAiCommand(
@@ -251,7 +258,12 @@ export default function App() {
         geminiKey || undefined,
       );
       syncProject(res.project);
-      return res.reply;
+      if (res.actions_applied.length > 0) {
+        showToast(`AI 指令已生效：${res.actions_applied[0]}`);
+      } else {
+        showToast('已回覆說明（未更動時間軸，請查看對話框）');
+      }
+      return res;
     } finally {
       setBusy(false);
     }
@@ -518,6 +530,7 @@ export default function App() {
                 onGeminiKeyChange={setGeminiKey}
                 onRunCommand={handleRunCommand}
                 onUpdateEngine={handleUpdateEngine}
+                onGoTranscript={() => setActiveTab('transcript')}
                 onBackendUrlSaved={() => {
                   showToast('已套用後端連線位址，重新檢測連線中...');
                   void refreshServerState();

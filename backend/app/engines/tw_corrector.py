@@ -105,16 +105,20 @@ _STRIP_INTERJECTION_TOKENS = (
 STRONG_CUE_RE = re.compile(
     r"(?:"
     r"(?:講|說|唸|念)錯了?[，,、！!?\s]*(?:重|再)(?:來|講|錄|說)?(?:一[次遍])?"
+    r"|(?:剛剛|剛才|前面|這段)[，,、\s]*(?:切掉|剪掉|刪掉|重來|重講|重錄|重說)"
     r"|重新(?:講|說|來|錄)(?:一[次遍])?"
+    r"|從頭(?:講|說|來|錄)(?:一[次遍])?"
     r"|重來(?:一[次遍])?"
     r"|重講(?:一[次遍])?"
     r"|重錄(?:一[次遍])?"
+    r"|重說(?:一[次遍])?"
     r"|卡詞了?"
     r"|吃螺絲了?"
+    r"|打結了?"
     r"|口誤了?"
+    r"|(?:講|說|唸|念)反了?"
     r"|不對不對"
-    r"|不對[，,、！!?\s]*(?:重|再)(?:來|講|錄|說)?"
-    r"|等一下[，,、！!?\s]*(?:重|再)(?:來|講|錄|說)?"
+    r"|(?:不對|錯了|不好意思|拍謝|算了|等一下|等等)[，,、！!?\s]*(?:重|再)(?:來|講|錄|說)?(?:一[次遍])?"
     r")"
 )
 
@@ -124,7 +128,7 @@ AMBIGUOUS_CUE_RE = re.compile(r"(?:講|說|唸|念)錯了?")
 # 弱口誤提示（僅當整句扣除感嘆詞與提示詞後剩餘 ≤ 2 字才視為口誤，避免誤刪「我再一次提醒大家」）
 WEAK_CUE_RE = re.compile(
     r"(?:"
-    r"再(?:講|說|來)?一(?:次|遍)"
+    r"再(?:講|說|來|錄)?一(?:次|遍)"
     r"|不對"
     r"|等一下"
     r"|(?:這段|前面)(?:剪掉|切掉)"
@@ -146,6 +150,21 @@ _ORDINAL_PREFIX_RE = re.compile(
     r"|(?:步驟|技巧|方法|重點|原則|秘訣|招數)([一二三四五六七八九十0-9]+)"
     r"|(首先|其次|再來|最後|接下來|另外|第一點|第二點|第三點|第四點|第五點)"
     r")"
+)
+
+# 修辭排比連接詞（避免單句內「一邊…一邊…」「越來越…越來越…」被誤判成句內卡詞重講）
+_PARALLEL_PREFIXES = (
+    "越來越",
+    "一邊",
+    "一下",
+    "有時候",
+    "不是",
+    "不要",
+    "可以",
+    "因為",
+    "如果",
+    "不管",
+    "無論",
 )
 
 _OPENCC_INSTANCE = None
@@ -238,7 +257,24 @@ def _char_bigrams(s: str) -> set[str]:
     return {s[i : i + 2] for i in range(len(s) - 1)}
 
 
-def _retake_similarity(prev_text: str, next_text: str) -> tuple[bool, str]:
+def _is_contrast_pair(a: str, b: str) -> bool:
+    """偵測刻意對比句（如「我覺得這個很好用」vs「我覺得那個不好用」），避免誤刪正常比較內容。"""
+    demo_pair = ("這個" in a and "那個" in b) or ("這邊" in a and "那邊" in b) or ("左手" in a and "右手" in b) or ("左腳" in a and "右腳" in b)
+    if demo_pair:
+        return True
+    if len(a) <= 10 and len(b) <= 10:
+        neg_a = any(k in a for k in ("不好", "不要", "不能", "不行", "沒有"))
+        neg_b = any(k in b for k in ("不好", "不要", "不能", "不行", "沒有"))
+        if neg_a != neg_b and ("這" in a and "那" in b):
+            return True
+    return False
+
+
+def _retake_similarity(
+    prev_text: str,
+    next_text: str,
+    aggressive: bool = False,
+) -> tuple[bool, str]:
     """
     判斷 prev_text 是否為 next_text 的「講錯重講 NG 遍」。
     回傳: (is_ng_retake, human_readable_reason)
@@ -248,10 +284,14 @@ def _retake_similarity(prev_text: str, next_text: str) -> tuple[bool, str]:
     if len(a) < 2 or len(b) < 3:
         return False, ""
 
-    # 護欄：兩句皆為列點且序號不同（例如「第一個技巧…／第二個技巧…」、「首先…／其次…」）→ 絕非 NG 重講
+    # 護欄 1：兩句皆為列點且序號不同（例如「第一個技巧…／第二個技巧…」、「首先…／其次…」）→ 絕非 NG 重講
     ord_a = _extract_ordinal_key(prev_text)
     ord_b = _extract_ordinal_key(next_text)
     if ord_a and ord_b and ord_a != ord_b:
+        return False, ""
+
+    # 護欄 2：明顯正反／左右對比句（如「這個很好用／那個不好用」、「左手…／右手…」）→ 絕非 NG 重講
+    if _is_contrast_pair(a, b):
         return False, ""
 
     common_prefix = 0
@@ -261,31 +301,118 @@ def _retake_similarity(prev_text: str, next_text: str) -> tuple[bool, str]:
         else:
             break
 
-    # 1. 明顯半句中斷重講（前句以 ... / —— / 呃 / 啊 結尾，且開頭相同且後句更完整）
+    common_suffix = 0
+    for ca, cb in zip(reversed(a), reversed(b)):
+        if ca == cb:
+            common_suffix += 1
+        else:
+            break
+
+    # 1a. 明顯半句中斷重講（前句以 ... / —— / 呃 / 啊 結尾，且開頭相同且後句更完整）
     has_abort_tail = bool(re.search(r"(\.\.\.|…|—|--|呃|啊)$", prev_text.strip()))
     if has_abort_tail and common_prefix >= 2 and len(b) >= len(a):
         return True, f"講到一半卡詞重講（保留後方完整句，前 {common_prefix} 字相同）"
 
-    # 2. 開頭高度重複（至少 3 字相同、覆蓋前句 ≥ 60%，且後句長度 ≥ 前句 80%）
-    #    避免「我覺得這個很好用」vs「我覺得那個不好用」（3/8 = 37.5% < 60%）誤判
-    if common_prefix >= 3 and (common_prefix / len(a)) >= 0.60 and len(b) >= int(len(a) * 0.80):
+    # 1b. 真實 Whisper 無省略號半句卡詞（Whisper 幾乎不輸出 "..."，常輸出短短半句後停頓重講完整句）
+    ends_final_punct = prev_text.strip().endswith(("。", "！", "？", "!", "?"))
+    if not ends_final_punct and len(a) <= 12 and common_prefix >= 4 and len(b) >= len(a) + 3:
+        return True, f"講到一半停頓重開（前 {common_prefix} 字與後方完整句相同，保留後段）"
+
+    # 2. 開頭高度重複（至少 3 字相同、覆蓋前句 ≥ 55%，且後句長度 ≥ 前句 80%）
+    prefix_ratio_th = 0.48 if aggressive else 0.55
+    if common_prefix >= 3 and (common_prefix / len(a)) >= prefix_ratio_th and len(b) >= int(len(a) * 0.80):
         return True, f"偵測到重講同一句（開頭 {common_prefix} 字重複，保留最後一遍）"
 
-    # 3. 整體序列相似度高（整句講完微調重講，且前 2 字以上相符）
-    #    使用 0.78 門檻避免極短反義對句（如「我覺得這個很好用」vs「我覺得那個不好用」= 0.75）誤判
+    # 3. 整體序列相似度高（整句講完微調中間用詞再重講一遍，例如「手肘→手腕」「蹲低→重心放低」）
+    seq_th = 0.66 if aggressive else 0.72
     seq_ratio = SequenceMatcher(None, a, b).ratio()
-    if seq_ratio >= 0.78 and common_prefix >= 2:
+    if seq_ratio >= seq_th and (common_prefix >= 3 or common_suffix >= 3 or (common_prefix >= 2 and len(a) >= 8)):
         return True, f"偵測到整句重講（相似度 {int(seq_ratio * 100)}%，保留最後一遍）"
 
-    # 4. 字詞 Bigram 覆蓋率（前句 ≥ 6 字且 ≥ 70% 內容被後句重講涵蓋）
+    # 4. 字詞 Bigram 覆蓋率（前句大部分實質詞組被後句完整涵蓋，包含改掉開頭錯字如「托球→墊球」）
     bg_a = _char_bigrams(a)
     bg_b = _char_bigrams(b)
     if bg_a and bg_b:
         containment = len(bg_a & bg_b) / len(bg_a)
-        if len(a) >= 6 and containment >= 0.70 and len(b) >= len(a):
+        bg_th = 0.55 if aggressive else 0.62
+        min_len_a = 4 if aggressive else 5
+        if len(a) >= min_len_a and containment >= bg_th and len(b) >= int(len(a) * 0.90):
             return True, f"前句內容已由後句重講涵蓋（重疊率 {int(containment * 100)}%，保留最後一遍）"
 
     return False, ""
+
+
+def _find_intra_segment_restart_split(
+    text: str,
+    aggressive: bool = False,
+) -> tuple[int, str] | None:
+    """
+    偵測單一 Whisper 區段內「沒有說重來、也沒有長靜音」的直接重講切點，回傳 (split_char_idx, reason)：
+    Case A: 句內標點切出多子句，相鄰子句構成重講（如「發球時手肘要固定，發球時手腕要保持固定」）
+    Case B: 無標點直接重複開頭重開（如「排球發球要先排球發球要先拋穩再揮臂」）
+    """
+    # Case A: 依句內標點分句比對相鄰子句
+    clause_matches = list(re.finditer(r"[^，。！？、,.!?；;]+", text))
+    if len(clause_matches) >= 2:
+        for i in range(len(clause_matches) - 1):
+            c1 = clause_matches[i]
+            c2 = clause_matches[i + 1]
+            t1 = c1.group(0).strip()
+            t2 = c2.group(0).strip()
+            if len(_strip_punct(t1)) < 3 or len(_strip_punct(t2)) < 4:
+                continue
+            is_ng, reason = _retake_similarity(t1, t2, aggressive=aggressive)
+            if is_ng:
+                return c2.start(), f"單段內即時重講（{reason}）"
+
+    # Case B: 無標點直接重複開頭字詞重開（建立去標點字元 -> 原始字元索引表）
+    clean_chars: list[str] = []
+    orig_indices: list[int] = []
+    for idx, ch in enumerate(text):
+        if re.match(r"[\u4e00-\u9fffA-Za-z0-9]", ch):
+            clean_chars.append(ch.lower())
+            orig_indices.append(idx)
+    clean = "".join(clean_chars)
+    n = len(clean)
+    if n < 8:
+        return None
+
+    # 檢查句首前綴（或跳過 1~2 字語助詞後）是否在後方重複出現並展開更完整的句子
+    for offset in (0, 1, 2):
+        if offset >= n - 6:
+            break
+        sub = clean[offset:]
+        # 先避開修辭排比連接詞
+        if any(sub.startswith(p) for p in _PARALLEL_PREFIXES):
+            continue
+        max_k = len(sub) - 4
+        for k in range(3, max_k + 1):
+            # 計算從 0 與 k 開始的共同前綴長度
+            match_len = 0
+            while k + match_len < len(sub) and match_len < k and sub[match_len] == sub[k + match_len]:
+                match_len += 1
+            right_len = len(sub) - k
+            if match_len >= 4 and right_len >= k:
+                # 若左右為列點序號不同或對比句則跳過
+                split_pos = orig_indices[offset + k]
+                left_txt = text[:split_pos].strip()
+                right_txt = text[split_pos:].strip()
+                if not _is_contrast_pair(_strip_punct(left_txt), _strip_punct(right_txt)):
+                    ord_l = _extract_ordinal_key(left_txt)
+                    ord_r = _extract_ordinal_key(right_txt)
+                    if not (ord_l and ord_r and ord_l != ord_r):
+                        return split_pos, f"句中卡詞即時重講（開頭 {match_len} 字重複，保留後半完整句）"
+            elif match_len >= 3 and k <= 8 and right_len >= k + 3:
+                split_pos = orig_indices[offset + k]
+                left_txt = text[:split_pos].strip()
+                right_txt = text[split_pos:].strip()
+                if not _is_contrast_pair(_strip_punct(left_txt), _strip_punct(right_txt)):
+                    ord_l = _extract_ordinal_key(left_txt)
+                    ord_r = _extract_ordinal_key(right_txt)
+                    if not (ord_l and ord_r and ord_l != ord_r):
+                        return split_pos, f"句中短詞卡詞重開（開頭 {match_len} 字重複，保留後半完整句）"
+
+    return None
 
 
 def _split_segment_at_char(
@@ -578,21 +705,23 @@ def refine_segments_taiwan(
     segments: list[EditSegment],
     custom_vocabulary: list[str] | None = None,
     auto_mark_cuts: bool = True,
+    ng_sensitivity: str = "standard",
 ) -> tuple[list[EditSegment], list[str]]:
     """
     對所有時間軸區段執行：
     1. 台灣繁體用語與專有名詞校正
     2. 詞級／句級贅詞偵測
-    3. 高精度「講錯重講 (NG Take)」偵測（支援合併句切分、口誤回溯與多遍重講鏈，且防護列點／起手式／元語句誤判）
+    3. 高精度「講錯重講 (NG Take)」偵測（含口誤提示切分、無提示句內重開切分、12 秒回溯、4 句／35 秒重講鏈）
     4. 口播金句／開頭高光評分
     """
+    aggressive = ng_sensitivity == "aggressive"
     notes: list[str] = []
     corrected_count = 0
     filler_count = 0
     ng_count = 0
     silence_count = 0
 
-    # Phase A: 文字繁中校正、贅詞偵測、以及口誤提示處理（含合併句切分）
+    # Phase A: 文字繁中校正、贅詞偵測、口誤提示處理與單段內重講切分
     processed: list[EditSegment] = []
     backtrack_targets: list[int] = []  # 記錄需要往回檢查前一句的 processed 索引
 
@@ -628,7 +757,7 @@ def refine_segments_taiwan(
             processed.append(seg)
             continue
 
-        prev_speech = _find_prev_speech(processed, len(processed), seg.start_ms) if processed else None
+        prev_speech = _find_prev_speech(processed, len(processed), seg.start_ms, max_gap_ms=12_000) if processed else None
         cue_mode, split_idx, should_bt, cue_reason = _classify_cue_segment(seg, prev_speech)
 
         if cue_mode == "split" and split_idx is not None:
@@ -643,7 +772,6 @@ def refine_segments_taiwan(
                 _mark_word_level_fillers(seg_b, auto_mark_cuts)
                 processed.append(seg_b)
                 continue
-            # 無法切分時退回不誤刪（避免整段正確句遺失）
 
         if cue_mode == "whole_ng":
             seg.kind = "ng_take"
@@ -657,17 +785,33 @@ def refine_segments_taiwan(
                 backtrack_targets.append(cue_idx)
             continue
 
-        _mark_word_level_fillers(seg, auto_mark_cuts)
-        processed.append(seg)
+        # Phase A2: 檢查「無口誤提示語」的單段內即時重講（支援最多連切 3 遍）
+        cur_piece = seg
+        for _ in range(3):
+            intra = _find_intra_segment_restart_split(cur_piece.text, aggressive=aggressive)
+            if not intra:
+                break
+            intra_idx, intra_reason = intra
+            split_res = _split_segment_at_char(cur_piece, intra_idx, auto_mark_cuts, intra_reason)
+            if split_res is None:
+                break
+            seg_a, seg_b = split_res
+            ng_count += 1
+            processed.append(seg_a)
+            cur_piece = seg_b
+
+        _mark_word_level_fillers(cur_piece, auto_mark_cuts)
+        processed.append(cur_piece)
 
     # 重編 order
     for i, s in enumerate(processed):
         s.order = i
 
-    # Phase B: 回溯處理（僅在純口誤提示／提示前無實質內容，且前一句相隔 ≤ 8 秒時才標記前一句為 NG）
+    # Phase B: 回溯處理（純口誤提示／提示前無實質內容，且前一句相隔 ≤ 12 秒時標記前一句為 NG）
+    backtrack_gap_ms = 16_000 if aggressive else 12_000
     for cue_idx in backtrack_targets:
         prev_speech = _find_prev_speech(
-            processed, cue_idx, processed[cue_idx].start_ms, max_gap_ms=8_000
+            processed, cue_idx, processed[cue_idx].start_ms, max_gap_ms=backtrack_gap_ms
         )
         if prev_speech and prev_speech.kind != "ng_take":
             prev_speech.kind = "ng_take"
@@ -676,7 +820,9 @@ def refine_segments_taiwan(
             if auto_mark_cuts:
                 prev_speech.is_deleted = True
 
-    # Phase C: 連續重講鏈偵測（跨過中間靜音與贅詞，支援 2~5 遍連講只留最後一遍，間隔 ≤ 20 秒）
+    # Phase C: 連續重講鏈偵測（跨過中間靜音、贅詞與簡短過場句，支援 2~5 遍連講只留最後一遍）
+    lookahead_window = 6 if aggressive else 4
+    max_retake_gap_ms = 45_000 if aggressive else 35_000
     candidate_indices = [
         idx
         for idx, s in enumerate(processed)
@@ -686,11 +832,11 @@ def refine_segments_taiwan(
         curr_seg = processed[idx]
         if curr_seg.kind == "ng_take":
             continue
-        for lookahead in range(pos + 1, min(len(candidate_indices), pos + 3)):
+        for lookahead in range(pos + 1, min(len(candidate_indices), pos + 1 + lookahead_window)):
             next_seg = processed[candidate_indices[lookahead]]
-            if next_seg.start_ms - curr_seg.end_ms > 20_000:
+            if next_seg.start_ms - curr_seg.end_ms > max_retake_gap_ms:
                 break
-            is_ng, reason = _retake_similarity(curr_seg.text, next_seg.text)
+            is_ng, reason = _retake_similarity(curr_seg.text, next_seg.text, aggressive=aggressive)
             if is_ng:
                 curr_seg.kind = "ng_take"
                 curr_seg.reason = reason

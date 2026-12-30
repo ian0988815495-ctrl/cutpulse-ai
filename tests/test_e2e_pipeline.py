@@ -488,3 +488,189 @@ def test_colab_notebook_and_tunnel_module():
     cmd_c, _, marker_c = colab_tunnel._provider_spec("cloudflared", 8000)
     assert "--protocol" in cmd_c and "http2" in cmd_c and marker_c == "Registered tunnel connection"
 
+
+def test_volleyball_course_ng_v3_and_real_mp4_before_after(tmp_path: Path):
+    """排球線上課程真實 NG 情境端到端測試：詞級停頓切分、句內無重來提示重講、句中改詞重講、防誤刪與真實 MP4 輸出對照。"""
+    from app.engines.speech_aligner import _split_words_into_clause_segments
+
+    # 1. 驗證 Whisper 詞級停頓 (>=320ms) 會將原本黏在一起的 NG 半句與重講切開
+    glued_words = [
+        WordToken(id="w0", text="墊球", start_ms=0, end_ms=400),
+        WordToken(id="w1", text="手肘", start_ms=420, end_ms=900),
+        WordToken(id="w2", text="要", start_ms=920, end_ms=1100),
+        # 360ms 詞間停頓（低於 VAD 450ms，舊版不會切開！）
+        WordToken(id="w3", text="墊球", start_ms=1460, end_ms=1850),
+        WordToken(id="w4", text="手腕", start_ms=1860, end_ms=2300),
+        WordToken(id="w5", text="要往下壓", start_ms=2320, end_ms=3200),
+    ]
+    clauses = _split_words_into_clause_segments(glued_words, duration_ms=4000, pause_split_ms=320)
+    assert len(clauses) == 2
+    assert clauses[0][2] == "墊球手肘要" and clauses[1][2] == "墊球手腕要往下壓"
+
+    # 2. 建立 24 秒真實 MP4 排球課程測試片
+    vb_mp4 = tmp_path / "volleyball_course.mp4"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=#1c2026:s=720x1280:r=24:d=24",
+            "-f",
+            "lavfi",
+            "-i",
+            "aevalsrc='0.25*sin(2*PI*240*t)':s=48000:d=24",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            str(vb_mp4),
+        ],
+        check=True,
+    )
+
+    store = ProjectStore(tmp_path / "store")
+    proj = store.create("排球線上課程實測", "talking_head")
+    dest = store.project_dir(proj.id) / "media" / "volleyball_course.mp4"
+    dest.write_bytes(vb_mp4.read_bytes())
+    proj.media = probe_media(dest)
+
+    # 模擬 Whisper 輸出（含 3 種舊版漏抓的排球課程 NG + 正常教學列點與結尾）
+    raw_segs = [
+        EditSegment(
+            id="vb1",
+            order=0,
+            start_ms=0,
+            end_ms=4500,
+            kind="speech",
+            text="發球的時候手肘要固定，發球的時候手腕要保持固定並往前送。",
+        ),
+        EditSegment(
+            id="vb2",
+            order=1,
+            start_ms=4500,
+            end_ms=8500,
+            kind="speech",
+            text="排球墊球要先排球墊球要先蹲低並雙手夾緊。",
+        ),
+        EditSegment(
+            id="vb3",
+            order=2,
+            start_ms=8500,
+            end_ms=11500,
+            kind="speech",
+            text="扣球起跳的時候要先蹲低再往上跳",
+        ),
+        EditSegment(
+            id="vb4",
+            order=3,
+            start_ms=12000,
+            end_ms=15500,
+            kind="speech",
+            text="扣球起跳前要先重心放低再往上跳。",
+        ),
+        EditSegment(
+            id="vb5",
+            order=4,
+            start_ms=16000,
+            end_ms=18000,
+            kind="speech",
+            text="第一個重點是左手穩穩拋球",
+        ),
+        EditSegment(
+            id="vb6",
+            order=5,
+            start_ms=18500,
+            end_ms=21000,
+            kind="speech",
+            text="第二個重點是右手順勢揮臂",
+        ),
+        EditSegment(
+            id="vb7",
+            order=6,
+            start_ms=21500,
+            end_ms=24000,
+            kind="speech",
+            text="記得課前熱身伸展避免肩關節受傷！",
+        ),
+    ]
+    for s in raw_segs:
+        s.words = rebuild_word_tokens_for_text(s)
+
+    refined, notes = refine_segments_taiwan(raw_segs, auto_mark_cuts=True)
+    deleted_ng = [s for s in refined if s.kind == "ng_take" and s.is_deleted]
+    kept = [s for s in refined if not s.is_deleted and s.kind != "silence"]
+    kept_text = "".join(s.text for s in kept)
+
+    # 3 種 NG 皆須被精準揪出並刪除
+    assert len(deleted_ng) == 3, f"預期刪 3 段 NG，實際: {[(s.text, s.kind) for s in refined]}"
+    assert "手肘要固定" not in kept_text
+    assert "手腕要保持固定並往前送" in kept_text
+    assert "排球墊球要先排球墊球" not in kept_text
+    assert "排球墊球要先蹲低並雙手夾緊" in kept_text
+    assert "起跳的時候要先蹲低" not in kept_text
+    assert "扣球起跳前要先重心放低再往上跳" in kept_text
+    # 正常教學列點與結尾絕不誤刪
+    assert "第一個重點是左手穩穩拋球" in kept_text
+    assert "第二個重點是右手順勢揮臂" in kept_text
+    assert "記得課前熱身伸展避免肩關節受傷" in kept_text
+
+    # 實際匯出 MP4，確認成片時長比原片 24 秒顯著縮短（刪掉約 6.5 秒 NG）
+    proj.segments = refined
+    proj.export_settings.resolution = "720p"
+    rec = render_project_video(proj, dest, None, store.exports_dir(proj.id))
+    assert rec.size_bytes > 20_000
+    assert 13_500 <= rec.duration_ms <= 19_000, f"成片時長異常: {rec.duration_ms}ms"
+
+
+def test_ai_chat_commands_without_gemini_key_e2e(tmp_path: Path):
+    """驗證不填 Gemini Key 時，AI 下指令能真實修改時間軸、參數與成片時長，且超範圍指令給明確提示而非靜默無效。"""
+    client = TestClient(app)
+    proj = client.post("/api/projects/demo").json()
+    pid = proj["id"]
+
+    # 先全部還原，模擬未剪輯狀態
+    r0 = client.post(f"/api/projects/{pid}/ai-command", json={"instruction": "全部還原"}).json()
+    assert r0["actions_applied"], r0
+    assert all(not s["is_deleted"] for s in r0["project"]["segments"])
+
+    # 指令 1：使用 UI placeholder 原句「把講錯的刪掉，節奏調快」（舊版完全沒反應！）
+    r1 = client.post(f"/api/projects/{pid}/ai-command", json={"instruction": "把講錯的刪掉，節奏調快"}).json()
+    assert len(r1["actions_applied"]) >= 2, r1
+    assert r1["project"]["export_settings"]["keep_breath_padding_ms"] == 60
+    by_id1 = {s["id"]: s for s in r1["project"]["segments"]}
+    assert by_id1["demo_s1"]["is_deleted"] is True  # NG 已被重偵測並刪除
+    assert by_id1["demo_sil1"]["is_deleted"] is True  # 快節奏順便去氣口
+
+    # 指令 2：不加引號按關鍵字刪段 + 調整門檻
+    r2 = client.post(
+        f"/api/projects/{pid}/ai-command",
+        json={"instruction": "把提到三分鐘的刪掉，靜音門檻調成 -30dB"},
+    ).json()
+    assert len(r2["actions_applied"]) >= 2, r2
+    assert r2["project"]["engine_settings"]["silence_threshold_db"] == -30.0
+    by_id2 = {s["id"]: s for s in r2["project"]["segments"]}
+    assert by_id2["demo_s4"]["is_deleted"] is True
+
+    # 指令 3：按段號還原第 7 段
+    r3 = client.post(f"/api/projects/{pid}/ai-command", json={"instruction": "還原第 7 段"}).json()
+    assert any("還原第 7 段" in a for a in r3["actions_applied"]), r3
+
+    # 指令 4：超出免費本機規則的複雜指令（且切換混合模式沒填 Key）-> 必須明確提示去哪拿免費不綁卡 Key，不可靜默無效
+    r4 = client.post(
+        f"/api/projects/{pid}/ai-command",
+        json={"instruction": "幫我把整體剪得像電影預告片情緒起伏", "engine_mode": "hybrid_gemini"},
+    ).json()
+    assert r4["actions_applied"] == []
+    assert "aistudio.google.com/apikey" in r4["reply"]
+    assert "不需綁卡" in r4["reply"]
+
+

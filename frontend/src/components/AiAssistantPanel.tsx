@@ -1,11 +1,19 @@
-import { useState } from 'react';
-import { Bot, Cpu, Link2, Send, Sparkles } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { Bot, CheckCircle2, Cpu, FileText, Info, Link2, Send, Sparkles } from 'lucide-react';
 import { getBackendBaseUrl, setBackendBaseUrl } from '../api/client';
-import type { EngineMode, EngineSettings, HardwareCapabilities, ProjectState } from '../types/edl';
+import type {
+  AiCommandResponse,
+  EngineMode,
+  EngineSettings,
+  HardwareCapabilities,
+  ProjectState,
+} from '../types/edl';
 
 interface ChatMsg {
   role: 'user' | 'ai';
   text: string;
+  actions?: string[];
+  engineUsed?: string;
 }
 
 interface AiAssistantPanelProps {
@@ -14,16 +22,18 @@ interface AiAssistantPanelProps {
   geminiKey: string;
   busy: boolean;
   onGeminiKeyChange: (k: string) => void;
-  onRunCommand: (instruction: string) => Promise<string>;
+  onRunCommand: (instruction: string) => Promise<AiCommandResponse>;
   onUpdateEngine: (settings: EngineSettings) => Promise<void>;
+  onGoTranscript: () => void;
   onBackendUrlSaved: () => void;
 }
 
 const QUICK_PROMPTS = [
-  '去氣口和 NG 重講，節奏調緊湊',
+  '把講錯的 NG 重講刪掉，節奏調快',
+  '把 NG 偵測調嚴格重新剪',
+  '去靜音氣口，留白調成 80ms',
   '幫我抓 30 秒高光精華並改成 9:16',
   '換成極簡 Vlog 字幕',
-  '在開頭加上標題字卡「免費 AI 神器」',
   '全部還原',
 ];
 
@@ -35,19 +45,45 @@ export function AiAssistantPanel({
   onGeminiKeyChange,
   onRunCommand,
   onUpdateEngine,
+  onGoTranscript,
   onBackendUrlSaved,
 }: AiAssistantPanelProps) {
   const [input, setInput] = useState('');
   const [messages, setMessages] = useState<ChatMsg[]>([
     {
       role: 'ai',
-      text: '嗨！直接用中文告訴我你想怎麼改這支片，例如「去氣口和講錯重講」、「濃縮成 30 秒高光」、「換極簡 Vlog 字幕」。目前預設 100% 免費模式執行！',
+      text:
+        '嗨！不用 API Key 就能免費直接用中文下指令，例如：\n' +
+        '• 「把講錯的刪掉，節奏調快」／「把 NG 偵測調嚴格重新剪」\n' +
+        '• 「刪掉第 2 段」／「刪掉 0:10 到 0:25」／「把提到熱身的刪掉」\n' +
+        '• 「抓 30 秒高光改成 9:16」／「關閉字幕」／「全部還原」',
     },
   ]);
   const [vocabInput, setVocabInput] = useState(
     project.engine_settings.custom_vocabulary.join(', '),
   );
   const [backendUrl, setBackendUrl] = useState(getBackendBaseUrl());
+  const chatLogRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    const el = chatLogRef.current;
+    if (el) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [messages]);
+
+  const totalSec = (project.media?.duration_ms || 0) / 1000;
+  const keptSec =
+    project.segments
+      .filter((s) => !s.is_deleted)
+      .reduce((acc, s) => acc + Math.max(0, s.end_ms - s.start_ms), 0) / 1000;
+  const hiddenCount = project.segments.filter((s) => s.is_deleted).length;
+  const ngCount = project.segments.filter((s) => s.kind === 'ng_take').length;
+
+  const missingHybridKey =
+    project.engine_settings.mode === 'hybrid_gemini' &&
+    !geminiKey.trim() &&
+    !capabilities?.gemini_env_configured;
 
   const sendPrompt = async (text: string) => {
     const clean = text.trim();
@@ -55,12 +91,24 @@ export function AiAssistantPanel({
     setMessages((prev) => [...prev, { role: 'user', text: clean }]);
     setInput('');
     try {
-      const reply = await onRunCommand(clean);
-      setMessages((prev) => [...prev, { role: 'ai', text: reply }]);
+      const res = await onRunCommand(clean);
+      setMessages((prev) => [
+        ...prev,
+        {
+          role: 'ai',
+          text: res.reply,
+          actions: res.actions_applied,
+          engineUsed: res.engine_used,
+        },
+      ]);
     } catch (err) {
       setMessages((prev) => [
         ...prev,
-        { role: 'ai', text: `執行遇到問題：${err instanceof Error ? err.message : String(err)}` },
+        {
+          role: 'ai',
+          text: `指令送出失敗：${err instanceof Error ? err.message : String(err)}`,
+          actions: [],
+        },
       ]);
     }
   };
@@ -86,14 +134,76 @@ export function AiAssistantPanel({
             AI 對話式剪輯（中文直接下指令）
           </span>
           <span style={{ color: 'var(--status-kept)' }}>
-            {project.engine_settings.mode === 'hybrid_gemini' ? '混合精準模式' : '100% 免費離線模式'}
+            {project.engine_settings.mode === 'hybrid_gemini' && !missingHybridKey
+              ? '混合 Gemini 免費層'
+              : '100% 免費本機規則'}
           </span>
         </div>
 
-        <div className="chat-log">
+        {/* 即時狀態列：在 AI 頁籤就能直接看到剪後時長與刪除段數變化 */}
+        <div className="stats-strip" style={{ marginBottom: 4 }}>
+          <div style={{ fontSize: 12 }}>
+            原片 {totalSec.toFixed(1)}s → 剪後 <strong>{keptSec.toFixed(1)}s</strong> · 已隱藏{' '}
+            {hiddenCount} 段（NG {ngCount}）
+          </div>
+          <button className="mini-action-btn" onClick={onGoTranscript}>
+            <FileText size={11} /> 查看逐字稿
+          </button>
+        </div>
+
+        {missingHybridKey && (
+          <div
+            className="notes-box"
+            style={{
+              borderColor: 'var(--accent-amber)',
+              fontSize: 12,
+              marginBottom: 4,
+            }}
+          >
+            <Info size={12} style={{ verticalAlign: -2, marginRight: 5 }} />
+            目前選了「混合精準模式」但尚未填 API Key：基本指令仍可免費執行；若要解析任意複雜語意指令，請至{' '}
+            <a
+              href="https://aistudio.google.com/apikey"
+              target="_blank"
+              rel="noreferrer"
+              style={{ color: 'var(--accent-amber)' }}
+            >
+              aistudio.google.com/apikey
+            </a>{' '}
+            免費申請免綁卡 Key 並貼在下方。
+          </div>
+        )}
+
+        <div ref={chatLogRef} className="chat-log">
           {messages.map((m, i) => (
             <div key={i} className={`chat-bubble ${m.role}`}>
-              {m.text}
+              <div>{m.text}</div>
+              {m.role === 'ai' && m.actions && m.actions.length > 0 && (
+                <div
+                  style={{
+                    marginTop: 6,
+                    display: 'flex',
+                    flexWrap: 'wrap',
+                    gap: 4,
+                    alignItems: 'center',
+                  }}
+                >
+                  {m.actions.map((act, idx) => (
+                    <span
+                      key={idx}
+                      className="seg-badge highlight"
+                      style={{ fontSize: 11, display: 'inline-flex', alignItems: 'center', gap: 3 }}
+                    >
+                      <CheckCircle2 size={10} /> {act}
+                    </span>
+                  ))}
+                </div>
+              )}
+              {m.role === 'ai' && m.actions && m.actions.length === 0 && (
+                <div style={{ marginTop: 4, fontSize: 11, color: 'var(--accent-amber)' }}>
+                  尚未更動時間軸（請調整指令語法或填入免費 Gemini API Key）
+                </div>
+              )}
             </div>
           ))}
         </div>
@@ -123,7 +233,7 @@ export function AiAssistantPanel({
             className="studio-input"
             value={input}
             onChange={(e) => setInput(e.target.value)}
-            placeholder="輸入剪輯指令，例如：把講錯的刪掉、節奏調快..."
+            placeholder="例如：把講錯的刪掉、節奏調快、刪掉第 2 段、刪掉 0:10 到 0:20..."
           />
           <button
             id="btn-send-ai-command"
@@ -161,7 +271,7 @@ export function AiAssistantPanel({
               <span className="free-tag">$0 免費</span>
             </div>
             <div className="choice-desc">
-              使用 Google Colab 免費 T4 GPU 跑 Faster-Whisper 繁中對齊、台灣用語校對、NG 重講自動剔除與規則指令，完全免 API 費。
+              使用 Google Colab 免費 T4 GPU 跑 Faster-Whisper 繁中對齊、台灣用語校對、NG 重講自動剔除與規則指令，完全免 API Key。
             </div>
           </button>
 
@@ -174,7 +284,7 @@ export function AiAssistantPanel({
               <span style={{ color: 'var(--accent-amber)', fontSize: 11 }}>不需綁卡免費層</span>
             </div>
             <div className="choice-desc">
-              語音與剪輯走免費 GPU，搭配 Google AI Studio 免費層 API Key（不需綁卡，預設 gemini-4-hydrogen）強化深層 NG 語意判斷與複雜對話剪輯。
+              語音與剪輯走免費 GPU，搭配 Google AI Studio 免費層 API Key（不需綁卡，預設 gemini-4-hydrogen）強化深層 NG 語意判斷與任意複雜對話剪輯。
             </div>
           </button>
         </div>
@@ -190,7 +300,7 @@ export function AiAssistantPanel({
               className="studio-input"
               value={geminiKey}
               onChange={(e) => onGeminiKeyChange(e.target.value)}
-              placeholder="選填：貼上 Google AI Studio 免費層 API Key（不需綁卡；留空會自動走免費本機模式）"
+              placeholder="選填：貼上 aistudio.google.com/apikey 免費 Key（留空仍可免費執行規則指令）"
             />
           </div>
         )}
@@ -211,7 +321,7 @@ export function AiAssistantPanel({
             className="studio-input"
             value={vocabInput}
             onChange={(e) => setVocabInput(e.target.value)}
-            placeholder="例如：iPhone, Reels, Premiere, 品牌名稱"
+            placeholder="例如：iPhone, Reels, 排球, 墊球, 扣球, 攔網"
           />
           <button className="pill-btn" disabled={busy} onClick={() => void saveVocab()}>
             儲存
@@ -232,7 +342,7 @@ export function AiAssistantPanel({
             className="studio-input"
             value={backendUrl}
             onChange={(e) => setBackendUrl(e.target.value)}
-            placeholder="預設自動連線；若分開開啟可貼上 https://xxx.trycloudflare.com"
+            placeholder="預設自動連線；若分開開啟可貼上 https://xxx.run.pinggy-free.link"
           />
           <button
             className="pill-btn"

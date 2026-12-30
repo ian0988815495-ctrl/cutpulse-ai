@@ -316,6 +316,72 @@ def _load_wav_16k_float32(wav_path: Path):
     return np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
 
 
+def _join_whisper_words(words: list[WordToken]) -> str:
+    """將 Whisper 詞級 token 還原為自然字串（英文單字間保留空白，中文直接相接）。"""
+    out = ""
+    for w in words:
+        t = w.text.strip()
+        if not t:
+            continue
+        if out and out[-1].isascii() and out[-1].isalnum() and t[0].isascii() and t[0].isalnum():
+            out += " "
+        out += t
+    return out
+
+
+def _split_words_into_clause_segments(
+    words: list[WordToken],
+    duration_ms: int,
+    pause_split_ms: int = 320,
+    comma_pause_ms: int = 180,
+) -> list[tuple[int, int, str, list[WordToken]]]:
+    """
+    依 Whisper 詞級時間戳將過長或合併的語音區段拆成自然短句：
+    1. 詞間停頓 >= 320ms（即使低於 VAD 450ms 靜音門檻，仍切開 NG 卡詞與重講！）
+    2. 句尾標點（。！？!?）
+    3. 逗號／分號搭配 >= 180ms 微停頓
+    """
+    if not words:
+        return []
+
+    groups: list[list[WordToken]] = []
+    buf: list[WordToken] = []
+
+    for i, w in enumerate(words):
+        buf.append(w)
+        if i == len(words) - 1:
+            break
+        nxt = words[i + 1]
+        gap_ms = nxt.start_ms - w.end_ms
+        buf_text = _join_whisper_words(buf)
+        buf_len = len(re.sub(r"\s+", "", buf_text))
+
+        ends_sentence = bool(w.text) and w.text[-1] in "。！？!?"
+        ends_clause = bool(w.text) and w.text[-1] in "，,；;"
+
+        should_split = (
+            (gap_ms >= pause_split_ms and buf_len >= 2)
+            or (ends_sentence and buf_len >= 2)
+            or (ends_clause and gap_ms >= comma_pause_ms and buf_len >= 3)
+        )
+        if should_split:
+            groups.append(buf)
+            buf = []
+
+    if buf:
+        groups.append(buf)
+
+    result: list[tuple[int, int, str, list[WordToken]]] = []
+    for grp in groups:
+        txt = _join_whisper_words(grp).strip()
+        if not txt:
+            continue
+        s_ms = max(0, grp[0].start_ms)
+        e_ms = min(duration_ms, max(s_ms + 40, grp[-1].end_ms))
+        result.append((s_ms, e_ms, txt, grp))
+    return result
+
+
 def _run_faster_whisper(
     video_path: Path,
     metadata: MediaMetadata,
@@ -324,7 +390,7 @@ def _run_faster_whisper(
     min_silence_ms: int,
     custom_vocabulary: list[str] | None,
 ) -> tuple[list[EditSegment], str]:
-    """在 Colab T4 GPU 或本機 CPU 執行 Faster-Whisper 詞級辨識。"""
+    """在 Colab T4 GPU 或本機 CPU 執行 Faster-Whisper 詞級辨識，並依詞級停頓與句界切分短句利於 NG 偵測。"""
     device = "cuda" if has_cuda else "cpu"
     compute_type = "float16" if has_cuda else "int8"
     # 無 GPU 時自動改用輕量 small 模型，避免 CPU 推論超時或爆記憶體
@@ -343,7 +409,7 @@ def _run_faster_whisper(
             audio_np,
             language="zh",
             vad_filter=True,
-            vad_parameters={"min_silence_duration_ms": max(300, min_silence_ms)},
+            vad_parameters={"min_silence_duration_ms": max(260, min(min_silence_ms, 400))},
             word_timestamps=True,
             condition_on_previous_text=False,
             initial_prompt=initial_prompt,
@@ -385,27 +451,42 @@ def _run_faster_whisper(
                         )
                     )
 
-            words_aligned = bool(words)
             if words:
-                # 緊縮區段起迄至首尾真實詞界，剔除 Whisper 附帶的前後靜音尾韻
-                s_ms = max(0, words[0].start_ms)
-                e_ms = min(metadata.duration_ms, max(s_ms + 40, words[-1].end_ms))
-
-            seg = EditSegment(
-                id=f"seg_{uuid.uuid4().hex[:8]}",
-                order=0,
-                start_ms=s_ms,
-                end_ms=e_ms,
-                kind="speech",
-                text=text,
-                original_text=text,
-                words=words,
-                words_aligned=words_aligned,
-            )
-            if not seg.words:
+                # 依詞級停頓 (>=320ms) 與句界拆開，避免 Whisper 把「講錯半句＋重講完整句」黏在同一段
+                sub_clauses = _split_words_into_clause_segments(
+                    words,
+                    duration_ms=metadata.duration_ms,
+                    pause_split_ms=min(320, max(240, min_silence_ms - 80)),
+                    comma_pause_ms=180,
+                )
+                for cs, ce, ctext, cwords in sub_clauses:
+                    speech_segs.append(
+                        EditSegment(
+                            id=f"seg_{uuid.uuid4().hex[:8]}",
+                            order=0,
+                            start_ms=cs,
+                            end_ms=ce,
+                            kind="speech",
+                            text=ctext,
+                            original_text=ctext,
+                            words=cwords,
+                            words_aligned=True,
+                        )
+                    )
+            else:
+                seg = EditSegment(
+                    id=f"seg_{uuid.uuid4().hex[:8]}",
+                    order=0,
+                    start_ms=s_ms,
+                    end_ms=e_ms,
+                    kind="speech",
+                    text=text,
+                    original_text=text,
+                    words=[],
+                    words_aligned=False,
+                )
                 seg.words = rebuild_word_tokens_for_text(seg)
-                seg.words_aligned = False
-            speech_segs.append(seg)
+                speech_segs.append(seg)
 
     if not speech_segs:
         return [], f"faster-whisper ({effective_model} / {device.upper()})"
